@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import unittest
 from unittest.mock import MagicMock
 
@@ -6,6 +8,7 @@ from updater import (
     ImageRef,
     UpdaterService,
     extract_digest_from_image_id,
+    verify_github_signature,
 )
 
 
@@ -105,6 +108,14 @@ class TestUpdaterService(unittest.TestCase):
         ] = f"ghcr.io/enespl/my-app@{new_digest}"
         results_3 = service.check_once()
         self.assertEqual(results_3[0].status, "up_to_date")
+
+    def test_verify_github_signature(self):
+        secret = "super-secret"
+        payload = b'{"action":"published"}'
+        sig = "sha256=" + hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+        self.assertTrue(verify_github_signature(secret, payload, sig))
+        self.assertFalse(verify_github_signature(secret, payload, "sha256=deadbeef"))
+        self.assertFalse(verify_github_signature("", payload, sig))
 
 
 if __name__ == "__main__":
