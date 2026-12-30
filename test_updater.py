@@ -117,6 +117,104 @@ class TestUpdaterService(unittest.TestCase):
         self.assertFalse(verify_github_signature(secret, payload, "sha256=deadbeef"))
         self.assertFalse(verify_github_signature("", payload, sig))
 
+    def test_explicit_enabled_annotation_bypasses_owner_filter(self):
+        cfg = Config(
+            ghcr_username="eNesPL",
+            ghcr_token="ghp_test",
+            ghcr_owner_filter="enespl",
+            namespaces=["musicbot"],
+            watch_kinds=["deployments"],
+            only_latest_tag=True,
+        )
+        mock_ghcr = MagicMock()
+        mock_k8s = MagicMock()
+        mock_ghcr.get_remote_digest.return_value = "sha256:newmuse"
+        mock_k8s.list_workloads.return_value = [
+            {
+                "metadata": {
+                    "name": "muse",
+                    "annotations": {
+                        "ghcr-updater.io/enabled": "true",
+                        "ghcr-updater.io/allow-any-tag": "true",
+                    },
+                },
+                "spec": {
+                    "selector": {"matchLabels": {"app": "muse"}},
+                    "template": {
+                        "spec": {
+                            "containers": [
+                                {
+                                    "name": "muse",
+                                    "image": "ghcr.io/museofficial/muse:yt-dlp-latest",
+                                }
+                            ]
+                        }
+                    },
+                },
+            }
+        ]
+        mock_k8s.list_pods.return_value = [
+            {
+                "metadata": {"name": "muse-1", "labels": {"app": "muse"}},
+                "status": {
+                    "containerStatuses": [
+                        {"name": "muse", "imageID": "ghcr.io/museofficial/muse@sha256:oldmuse"}
+                    ]
+                },
+            }
+        ]
+        service = UpdaterService(cfg, ghcr_client=mock_ghcr, k8s_client=mock_k8s)
+        results = service.check_once()
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].status, "updated")
+
+    def test_skips_restart_when_new_digest_already_running_alongside_old_pod(self):
+        cfg = Config(
+            ghcr_username="eNesPL",
+            ghcr_token="ghp_test",
+            ghcr_owner_filter="enespl",
+            namespaces=["ghcr-updater"],
+            watch_kinds=["deployments"],
+        )
+        mock_ghcr = MagicMock()
+        mock_k8s = MagicMock()
+        mock_ghcr.get_remote_digest.return_value = "sha256:newdigest"
+        mock_k8s.list_workloads.return_value = [
+            {
+                "metadata": {
+                    "name": "ghcr-k8s-updater",
+                    "annotations": {"ghcr-updater.io/self-update": "true"},
+                },
+                "spec": {
+                    "selector": {"matchLabels": {"app": "ghcr-k8s-updater"}},
+                    "template": {
+                        "spec": {
+                            "containers": [
+                                {
+                                    "name": "updater",
+                                    "image": "ghcr.io/enespl/ghcr-k8s-updater:latest",
+                                }
+                            ]
+                        }
+                    },
+                },
+            }
+        ]
+        mock_k8s.list_pods.return_value = [
+            {
+                "metadata": {"name": "old-pod", "labels": {"app": "ghcr-k8s-updater"}},
+                "status": {"containerStatuses": [{"name": "updater", "imageID": "ghcr.io/enespl/ghcr-k8s-updater@sha256:olddigest"}]},
+            },
+            {
+                "metadata": {"name": "new-pod", "labels": {"app": "ghcr-k8s-updater"}},
+                "status": {"containerStatuses": [{"name": "updater", "imageID": "ghcr.io/enespl/ghcr-k8s-updater@sha256:newdigest"}]},
+            },
+        ]
+        service = UpdaterService(cfg, ghcr_client=mock_ghcr, k8s_client=mock_k8s)
+        results = service.check_once()
+        self.assertEqual(results[0].status, "rollout_in_progress")
+        mock_k8s.rollout_restart.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
