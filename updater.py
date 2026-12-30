@@ -550,6 +550,14 @@ class UpdaterService:
                 status_entry.running_digest = remote_digest
                 status_entry.status = "up_to_date"
                 logger.debug("[%s] Obraz aktualny (%s)", key, remote_digest)
+            elif remote_digest in running_digests:
+                logger.info(
+                    "[%s] Nowy obraz (%s) jest już uruchomiony w jednym z Podów (trwa kończenie starego Poda), pomijam restart.",
+                    key,
+                    remote_digest[:19],
+                )
+                status_entry.running_digest = remote_digest
+                status_entry.status = "rollout_in_progress"
             else:
                 last_restart_info = self._restarted_digests.get(key)
                 if (
@@ -656,9 +664,13 @@ class UpdaterService:
 
                             if not img_ref or img_ref.registry != "ghcr.io":
                                 continue
+                            explicitly_enabled = (
+                                annotations.get("ghcr-updater.io/enabled", "").lower() == "true"
+                            )
                             if (
                                 self.config.ghcr_owner_filter
                                 and img_ref.owner != self.config.ghcr_owner_filter
+                                and not explicitly_enabled
                             ):
                                 continue
                             if repo_filter and img_ref.repository.lower() != repo_filter:
