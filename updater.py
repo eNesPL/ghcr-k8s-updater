@@ -9,7 +9,10 @@ gdy pojawi się nowy digest obrazu.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import datetime as dt
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -95,6 +98,12 @@ class Config:
         default_factory=lambda: int(os.environ.get("RESTART_COOLDOWN_SECONDS", "180"))
     )
     webhook_url: str = field(default_factory=lambda: os.environ.get("WEBHOOK_URL", ""))
+    github_webhook_secret: str = field(
+        default_factory=lambda: os.environ.get("GITHUB_WEBHOOK_SECRET", "")
+    )
+    max_workers: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("MAX_WORKERS", "8")))
+    )
     http_port: int = field(default_factory=lambda: int(os.environ.get("HTTP_PORT", "8080")))
     dry_run: bool = field(
         default_factory=lambda: os.environ.get("DRY_RUN", "false").lower() == "true"
@@ -161,6 +170,7 @@ class GHCRClient:
         self.default_token = default_token
         self.timeout = timeout
         self._token_cache: dict[tuple[str, str], tuple[str, float]] = {}
+        self._token_lock = threading.Lock()
 
     def _get_bearer_token(
         self, repository: str, username: Optional[str] = None, pat_token: Optional[str] = None
@@ -171,10 +181,11 @@ class GHCRClient:
         cache_key = (repo_lower, pat[:8] if pat else "anon")
         now = time.time()
 
-        if cache_key in self._token_cache:
-            cached_token, expires_at = self._token_cache[cache_key]
-            if now < expires_at:
-                return cached_token
+        with self._token_lock:
+            if cache_key in self._token_cache:
+                cached_token, expires_at = self._token_cache[cache_key]
+                if now < expires_at:
+                    return cached_token
 
         params = urllib.parse.urlencode(
             {
@@ -194,7 +205,8 @@ class GHCRClient:
             if not token:
                 raise RuntimeError(f"Brak tokenu w odpowiedzi z ghcr.io/token dla {repo_lower}")
             # Tokeny GHCR są ważne zwykle 5-15 minut, buforujemy na 4 minuty
-            self._token_cache[cache_key] = (token, now + 240)
+            with self._token_lock:
+                self._token_cache[cache_key] = (token, now + 240)
             return token
 
     def get_remote_digest(
@@ -478,13 +490,120 @@ class UpdaterService:
         except Exception as exc:
             logger.warning("Błąd wysyłania powiadomienia webhook: %s", exc)
 
-    def check_once(self) -> list[WorkloadStatus]:
+    def trigger_async_check(self, only_repository: Optional[str] = None) -> None:
+        """Uruchamia sprawdzenie w tle (wykorzystywane przez webhook GitHub)."""
+        def _runner() -> None:
+            try:
+                self.check_once(only_repository=only_repository)
+            except Exception as exc:
+                logger.exception("Błąd podczas asynchronicznego sprawdzania (webhook): %s", exc)
+
+        t = threading.Thread(target=_runner, daemon=True)
+        t.start()
+
+    def _check_target(
+        self,
+        namespace: str,
+        kind_plural: str,
+        wl: dict[str, Any],
+        pods: list[dict[str, Any]],
+        c_name: str,
+        image_str: str,
+        img_ref: ImageRef,
+        now_ts: float,
+        now_iso: str,
+    ) -> tuple[str, WorkloadStatus]:
+        wl_name = wl.get("metadata", {}).get("name", "unknown")
+        pod_spec = wl.get("spec", {}).get("template", {}).get("spec", {})
+        key = f"{namespace}/{kind_plural}/{wl_name}/{c_name}"
+        prev_status = self.statuses.get(key)
+        status_entry = WorkloadStatus(
+            kind=kind_plural,
+            namespace=namespace,
+            name=wl_name,
+            container_name=c_name,
+            image=image_str,
+            last_checked=now_iso,
+            last_restarted=prev_status.last_restarted if prev_status else None,
+        )
+
+        try:
+            username, pat_token = self._resolve_credentials(namespace, pod_spec)
+            remote_digest = self.ghcr.get_remote_digest(
+                img_ref, username=username, pat_token=pat_token
+            )
+            running_digests = self._find_running_digests_for_workload(
+                wl, pods, c_name
+            )
+            running_digest = running_digests[0] if running_digests else None
+
+            status_entry.remote_digest = remote_digest
+            status_entry.running_digest = running_digest
+
+            if not running_digests:
+                logger.info(
+                    "[%s] Brak aktywnego Poda z imageID (np. trwa start lub skalowanie do 0), pomijam.",
+                    key,
+                )
+                status_entry.status = "up_to_date"
+            elif all(d == remote_digest for d in running_digests):
+                status_entry.running_digest = remote_digest
+                status_entry.status = "up_to_date"
+                logger.debug("[%s] Obraz aktualny (%s)", key, remote_digest)
+            else:
+                last_restart_info = self._restarted_digests.get(key)
+                if (
+                    last_restart_info
+                    and last_restart_info[0] == remote_digest
+                    and (now_ts - last_restart_info[1]) < self.config.restart_cooldown_seconds
+                ):
+                    logger.info(
+                        "[%s] Rollout dla digestu %s już trwa (cooldown %ds), czekam na start nowego Poda.",
+                        key,
+                        remote_digest[:19],
+                        self.config.restart_cooldown_seconds,
+                    )
+                    status_entry.status = "rollout_in_progress"
+                else:
+                    logger.info(
+                        "[%s] Wykryto nowy obraz %s! Uruchomiony digest: %s -> Nowy digest GHCR: %s. Restartuję %s/%s...",
+                        key,
+                        image_str,
+                        running_digest,
+                        remote_digest,
+                        kind_plural,
+                        wl_name,
+                    )
+                    if not self.config.dry_run:
+                        self.k8s.rollout_restart(
+                            namespace=namespace,
+                            kind_plural=kind_plural,
+                            name=wl_name,
+                        )
+                    self._restarted_digests[key] = (remote_digest, now_ts)
+                    status_entry.last_restarted = now_iso
+                    status_entry.status = "updated"
+                    self.total_restarts += 1
+                    self._send_webhook(
+                        f"🔄 **GHCR Updater**: Zrestartowano `{namespace}/{kind_plural}/{wl_name}` "
+                        f"(nowy obraz `{image_str}`: `{running_digest[:19] if running_digest else 'brak'}` -> `{remote_digest[:19]}`)"
+                    )
+
+        except Exception as exc:
+            logger.error("[%s] Błąd podczas sprawdzania obrazu %s: %s", key, image_str, exc)
+            status_entry.status = "error"
+            status_entry.error_message = str(exc)
+
+        return key, status_entry
+
+    def check_once(self, only_repository: Optional[str] = None) -> list[WorkloadStatus]:
         """Wykonuje pojedynczy cykl sprawdzenia wszystkich skonfigurowanych przestrzeni nazw i zasobów."""
         with self.lock:
             now_ts = time.time()
             now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
             self.last_run_at = now_iso
             results: list[WorkloadStatus] = []
+            repo_filter = only_repository.strip().lower() if only_repository else None
 
             namespaces = self.config.namespaces
             if "*" in namespaces or "all" in [n.lower() for n in namespaces]:
@@ -494,6 +613,7 @@ class UpdaterService:
                     if ns not in self.config.exclude_namespaces
                 ]
 
+            targets: list[tuple[str, str, dict[str, Any], list[dict[str, Any]], str, str, ImageRef]] = []
             for namespace in namespaces:
                 try:
                     pods = self.k8s.list_pods(namespace)
@@ -518,7 +638,6 @@ class UpdaterService:
                             continue
 
                         wl_name = wl.get("metadata", {}).get("name", "unknown")
-                        # Pomijamy samego siebie
                         if wl_name == "ghcr-k8s-updater" and annotations_skip_self(wl):
                             continue
 
@@ -542,94 +661,43 @@ class UpdaterService:
                                 and img_ref.owner != self.config.ghcr_owner_filter
                             ):
                                 continue
+                            if repo_filter and img_ref.repository.lower() != repo_filter:
+                                continue
                             if self.config.only_latest_tag and img_ref.tag != "latest":
                                 if annotations.get("ghcr-updater.io/allow-any-tag", "").lower() != "true":
                                     continue
 
-                            key = f"{namespace}/{kind_plural}/{wl_name}/{c_name}"
-                            prev_status = self.statuses.get(key)
-                            status_entry = WorkloadStatus(
-                                kind=kind_plural,
-                                namespace=namespace,
-                                name=wl_name,
-                                container_name=c_name,
-                                image=image_str,
-                                last_checked=now_iso,
-                                last_restarted=prev_status.last_restarted if prev_status else None,
-                            )
+                            targets.append((namespace, kind_plural, wl, pods, c_name, image_str, img_ref))
 
-                            try:
-                                username, pat_token = self._resolve_credentials(namespace, pod_spec)
-                                remote_digest = self.ghcr.get_remote_digest(
-                                    img_ref, username=username, pat_token=pat_token
-                                )
-                                running_digests = self._find_running_digests_for_workload(
-                                    wl, pods, c_name
-                                )
-                                running_digest = running_digests[0] if running_digests else None
-
-                                status_entry.remote_digest = remote_digest
-                                status_entry.running_digest = running_digest
-
-                                if not running_digests:
-                                    logger.info(
-                                        "[%s] Brak aktywnego Poda z imageID (np. trwa start lub skalowanie do 0), pomijam.",
-                                        key,
-                                    )
-                                    status_entry.status = "up_to_date"
-                                elif all(d == remote_digest for d in running_digests):
-                                    status_entry.running_digest = remote_digest
-                                    status_entry.status = "up_to_date"
-                                    logger.debug("[%s] Obraz aktualny (%s)", key, remote_digest)
-                                else:
-                                    # Sprawdzamy czy nie zrestartowaliśmy już tego zasobu pod ten konkretny remote_digest
-                                    last_restart_info = self._restarted_digests.get(key)
-                                    if (
-                                        last_restart_info
-                                        and last_restart_info[0] == remote_digest
-                                        and (now_ts - last_restart_info[1]) < self.config.restart_cooldown_seconds
-                                    ):
-                                        logger.info(
-                                            "[%s] Rollout dla digestu %s już trwa (cooldown %ds), czekam na start nowego Poda.",
-                                            key,
-                                            remote_digest[:19],
-                                            self.config.restart_cooldown_seconds,
-                                        )
-                                        status_entry.status = "rollout_in_progress"
-                                    else:
-                                        logger.info(
-                                            "[%s] Wykryto nowy obraz %s! Uruchomiony digest: %s -> Nowy digest GHCR: %s. Restartuję %s/%s...",
-                                            key,
-                                            image_str,
-                                            running_digest,
-                                            remote_digest,
-                                            kind_plural,
-                                            wl_name,
-                                        )
-                                        if not self.config.dry_run:
-                                            self.k8s.rollout_restart(
-                                                namespace=namespace,
-                                                kind_plural=kind_plural,
-                                                name=wl_name,
-                                            )
-                                        self._restarted_digests[key] = (remote_digest, now_ts)
-                                        status_entry.last_restarted = now_iso
-                                        status_entry.status = "updated"
-                                        self.total_restarts += 1
-                                        self._send_webhook(
-                                            f"🔄 **GHCR Updater**: Zrestartowano `{namespace}/{kind_plural}/{wl_name}` "
-                                            f"(nowy obraz `{image_str}`: `{running_digest[:19] if running_digest else 'brak'}` -> `{remote_digest[:19]}`)"
-                                        )
-
-                            except Exception as exc:
-                                logger.error("[%s] Błąd podczas sprawdzania obrazu %s: %s", key, image_str, exc)
-                                status_entry.status = "error"
-                                status_entry.error_message = str(exc)
-
-                            self.statuses[key] = status_entry
-                            results.append(status_entry)
+            if len(targets) <= 1 or self.config.max_workers <= 1:
+                for t in targets:
+                    key, entry = self._check_target(*t, now_ts=now_ts, now_iso=now_iso)
+                    self.statuses[key] = entry
+                    results.append(entry)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(self.config.max_workers, len(targets))
+                ) as pool:
+                    futures = [
+                        pool.submit(self._check_target, *t, now_ts, now_iso)
+                        for t in targets
+                    ]
+                    for fut in concurrent.futures.as_completed(futures):
+                        key, entry = fut.result()
+                        self.statuses[key] = entry
+                        results.append(entry)
 
             return results
+
+
+def verify_github_signature(secret: str, payload: bytes, signature_header: str) -> bool:
+    """Weryfikuje nagłówek X-Hub-Signature-256 wysyłany przez GitHub Webhooks."""
+    if not secret or not signature_header or not signature_header.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(
+        secret.encode("utf-8"), payload, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(expected, signature_header.strip())
 
 
 def annotations_skip_self(workload: dict[str, Any]) -> bool:
@@ -830,6 +898,55 @@ def create_http_handler(service: UpdaterService):
                         "workloads": [asdict(r) for r in results],
                     },
                 )
+            elif self.path == "/webhook/github":
+                secret = service.config.github_webhook_secret
+                if not secret:
+                    self._send_json(503, {"error": "GITHUB_WEBHOOK_SECRET not configured"})
+                    return
+                content_len = int(self.headers.get("Content-Length", "0") or "0")
+                if content_len <= 0 or content_len > 1024 * 1024:
+                    self._send_json(400, {"error": "Invalid payload size"})
+                    return
+                raw_body = self.rfile.read(content_len)
+                sig = self.headers.get("X-Hub-Signature-256", "")
+                if not verify_github_signature(secret, raw_body, sig):
+                    logger.warning("Odrzucono webhook GitHub: nieprawidłowy podpis X-Hub-Signature-256")
+                    self._send_json(403, {"error": "Invalid signature"})
+                    return
+
+                event = (self.headers.get("X-GitHub-Event") or "").lower()
+                if event == "ping":
+                    self._send_json(200, {"status": "pong"})
+                    return
+
+                try:
+                    payload = json.loads(raw_body.decode("utf-8"))
+                except Exception:
+                    self._send_json(400, {"error": "Invalid JSON"})
+                    return
+
+                action = (payload.get("action") or "").lower()
+                if event in ("package", "registry_package") and action == "published":
+                    pkg = payload.get("package") or payload.get("registry_package") or {}
+                    pkg_name = (pkg.get("name") or "").strip().lower()
+                    owner = (
+                        (pkg.get("owner") or {}).get("login")
+                        or (payload.get("repository") or {}).get("owner", {}).get("login")
+                        or service.config.ghcr_owner_filter
+                        or ""
+                    ).strip().lower()
+                    only_repo = f"{owner}/{pkg_name}" if (owner and pkg_name) else None
+                    logger.info(
+                        "Odebrano webhook GitHub (%s/%s) dla %s — uruchamiam natychmiastowe sprawdzenie.",
+                        event,
+                        action,
+                        only_repo or "wszystkich",
+                    )
+                    service.trigger_async_check(only_repository=only_repo)
+                    self._send_json(202, {"status": "accepted", "repository": only_repo})
+                    return
+
+                self._send_json(200, {"status": "ignored", "event": event, "action": action})
             else:
                 self._send_json(404, {"error": "Not found"})
 
